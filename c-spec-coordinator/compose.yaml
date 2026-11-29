@@ -1,0 +1,25 @@
+services:
+  coordinator:
+    build: ./coordinator
+    env_file:
+      - .env
+    environment:
+      REQUEST_DB_PATH: /data/requests.sqlite3
+    volumes:
+      - coordinator-data:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+
+  ui:
+    build: ./ui
+    environment:
+      COORDINATOR_URL: http://coordinator:8000
+    depends_on:
+      - coordinator
+    ports:
+      - "127.0.0.1:8501:8501"
+    restart: unless-stopped
+
+volumes:
+  coordinator-data:
