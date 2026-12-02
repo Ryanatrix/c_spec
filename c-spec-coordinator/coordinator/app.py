@@ -11,8 +11,29 @@ from typing import Any
 
 import httpx
 from adaptive import point_prediction, upper_prediction
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+import hmac
+from fastapi import FastAPI, Header, HTTPException
+WORKER_TOKEN = os.getenv("WORKER_TOKEN", "")
+API_TOKEN = os.getenv("API_TOKEN", "")
+queue_round_robin_index = 0
+queue_least_outstanding_index = 0
+def require_worker_token(authorization: str | None) -> None:
+    if not WORKER_TOKEN:
+        raise HTTPException(status_code=503, detail="Worker token is not configured")
+
+    expected = f"Bearer {WORKER_TOKEN}"
+    if not authorization or not hmac.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="Invalid worker token")
+
+def require_api_token(authorization: str | None) -> None:
+    if not API_TOKEN:
+        raise HTTPException(status_code=503, detail="API token is not configured")
+
+    expected = f"Bearer {API_TOKEN}"
+    if not authorization or not hmac.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="Invalid API token")
+    
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 
@@ -44,6 +65,34 @@ adaptive_budget_lock = asyncio.Lock()
 adaptive_budget_reservations = 0
 round_robin_index = 0
 app = FastAPI(title="C-Spec Coordinator", version="0.2.0")
+@app.middleware("http")
+async def protect_coordinator_api(request, call_next):
+    path = request.url.path
+
+    # Kubernetes uses this route to check whether the coordinator is alive.
+    if path == "/health":
+        return await call_next(request)
+
+    # The worker routes already check the separate WORKER_TOKEN.
+    if path.startswith("/worker-jobs") or path == "/worker/heartbeat":
+        return await call_next(request)
+
+    if not API_TOKEN:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "API token is not configured"},
+        )
+
+    supplied_token = request.headers.get("authorization", "")
+    expected_token = f"Bearer {API_TOKEN}"
+
+    if not hmac.compare_digest(supplied_token, expected_token):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Invalid API token"},
+        )
+
+    return await call_next(request)
 
 
 REQUEST_COLUMNS: dict[str, str] = {
@@ -115,6 +164,83 @@ def initialize_database() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS worker_jobs (
+                job_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                worker_id TEXT,
+                lease_until REAL,
+                result_json TEXT,
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        job_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(worker_jobs)").fetchall()
+        }
+        if "target_worker_id" not in job_columns:
+            connection.execute(
+                "ALTER TABLE worker_jobs ADD COLUMN target_worker_id TEXT"
+            )
+
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS worker_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                attempt_role TEXT NOT NULL,
+                status TEXT NOT NULL,
+                target_worker_id TEXT NOT NULL,
+                worker_id TEXT,
+                lease_until REAL,
+                result_json TEXT,
+                prediction_json TEXT,
+                created_at REAL NOT NULL,
+                started_at REAL,
+                completed_at REAL,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (job_id) REFERENCES worker_jobs(job_id)
+            )
+            """
+        )
+
+        attempt_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(worker_attempts)").fetchall()
+        }
+        if "started_at" not in attempt_columns:
+            connection.execute("ALTER TABLE worker_attempts ADD COLUMN started_at REAL")
+        if "prediction_json" not in attempt_columns:
+            connection.execute(
+                "ALTER TABLE worker_attempts ADD COLUMN prediction_json TEXT"
+            )
+
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_worker_attempts_claim
+            ON worker_attempts (status, target_worker_id, created_at)
+            """
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_worker_attempts_job
+            ON worker_attempts (job_id)
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS worker_registry (
+                worker_id TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                last_seen REAL NOT NULL
+            )
+            """
+        )
 
 
 initialize_database()
@@ -127,6 +253,44 @@ class ChatRequest(BaseModel):
     hedge_delay_ms: int = Field(default=DEFAULT_HEDGE_DELAY_MS, ge=100, le=10000)
     ttft_target_ms: int = Field(default=DEFAULT_TTFT_TARGET_MS, ge=100, le=30000)
     duplicate_work_budget: int = Field(default=4, ge=0, le=20)
+
+class WorkerJobCreate(BaseModel):
+    prompt: str = Field(min_length=1, max_length=20000)
+    model_id: str = Field(default="Qwen/Qwen2.5-1.5B-Instruct")
+    max_tokens: int = Field(default=128, ge=1, le=512)
+    experiment_id: str = Field(default="manual")
+    policy: str = Field(default="round_robin")
+    hedge_delay_ms: int = Field(
+        default=DEFAULT_HEDGE_DELAY_MS,
+        ge=100,
+        le=10000,
+    )
+    duplicate_work_budget: int = Field(
+        default=1,
+        ge=0,
+        le=20,
+    )
+    ttft_target_ms: int = Field(
+        default=DEFAULT_TTFT_TARGET_MS,
+        ge=100,
+        le=30000,
+    )
+
+class WorkerClaim(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=100)
+
+class WorkerHeartbeat(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=100)
+    model_id: str = Field(min_length=1, max_length=200)
+    status: str = Field(default="idle", max_length=20)
+
+
+class WorkerJobResult(BaseModel):
+    worker_id: str = Field(min_length=1, max_length=100)
+    attempt_id: str = Field(min_length=1, max_length=100)
+    text: str
+    first_token_ms: float | None = None
+    completion_ms: float | None = None
 
 
 def save_request(record: dict[str, Any]) -> None:
@@ -252,8 +416,20 @@ def forecast_worker(
     }
 
 
-def recent_adaptive_budget_usage() -> int:
-    with db_connect() as connection:
+def recent_adaptive_budget_usage(
+    connection: sqlite3.Connection | None = None,
+) -> int:
+    if connection is None:
+        with db_connect() as owned_connection:
+            rows = owned_connection.execute(
+                """
+                SELECT hedge_launched FROM request_log
+                WHERE policy = 'adaptive_conformal'
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (ADAPTIVE_BUDGET_WINDOW,),
+            ).fetchall()
+    else:
         rows = connection.execute(
             """
             SELECT hedge_launched FROM request_log
@@ -296,6 +472,7 @@ async def probe_worker(worker: dict[str, str]) -> dict[str, Any]:
         timeout = httpx.Timeout(4.0, connect=3.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
             health_response = await client.get(f"{worker['url']}/health")
+
             health_response.raise_for_status()
             health = health_response.json()
             status_response = await client.get(f"{worker['url']}/status")
@@ -448,13 +625,748 @@ async def health() -> dict[str, Any]:
         "workers_configured": len(WORKERS),
     }
 
+@app.post("/worker-jobs")
+async def create_worker_job(
+    request: WorkerJobCreate,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    global queue_round_robin_index, queue_least_outstanding_index
+
+    require_api_token(authorization)
+
+    allowed_policies = {
+        "round_robin",
+        "least_outstanding",
+        "fixed_delay_hedge",
+        "adaptive_conformal",
+    }
+    if request.policy not in allowed_policies:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Queued jobs support: {sorted(allowed_policies)}",
+        )
+
+    now = time.time()
+
+    with db_connect() as connection:
+        live_workers = connection.execute(
+            """
+            SELECT worker_id
+            FROM worker_registry
+            WHERE model_id = ? AND last_seen >= ?
+            ORDER BY worker_id
+            """,
+            (request.model_id, now - 120),
+        ).fetchall()
+
+        if not live_workers:
+            raise HTTPException(
+                status_code=503,
+                detail="No recently active Kaggle worker supports this model",
+            )
+
+        outstanding_rows = connection.execute(
+            """
+            SELECT target_worker_id, COUNT(*) AS job_count
+            FROM worker_attempts
+            WHERE target_worker_id IS NOT NULL
+              AND (
+                  status = 'queued'
+                  OR (status = 'leased' AND lease_until >= ?)
+              )
+            GROUP BY target_worker_id
+            """,
+            (now,),
+        ).fetchall()
+        outstanding = {
+            row["target_worker_id"]: row["job_count"]
+            for row in outstanding_rows
+        }
+        prompt_chars = len(request.prompt)
+        forecasts = {
+            worker["worker_id"]: forecast_worker(
+                worker["worker_id"],
+                prompt_chars,
+                int(outstanding.get(worker["worker_id"], 0)),
+                0.0,
+            )
+            for worker in live_workers
+        }
+
+        if request.policy == "round_robin":
+            selected_worker = live_workers[
+                queue_round_robin_index % len(live_workers)
+            ]["worker_id"]
+            queue_round_robin_index += 1
+        elif request.policy == "adaptive_conformal":
+            selected_worker = min(
+                live_workers,
+                key=lambda worker: forecasts[worker["worker_id"]]["upper_ttft_ms"],
+            )["worker_id"]
+        else:
+            minimum_outstanding = min(
+                int(outstanding.get(worker["worker_id"], 0))
+                for worker in live_workers
+            )
+            least_loaded_workers = [
+                worker
+                for worker in live_workers
+                if int(outstanding.get(worker["worker_id"], 0))
+                == minimum_outstanding
+            ]
+            selected_worker = least_loaded_workers[
+                queue_least_outstanding_index % len(least_loaded_workers)
+            ]["worker_id"]
+            queue_least_outstanding_index += 1
+
+        adaptive_budget_used = 0
+        adaptive_hedge = False
+        effective_hedge_delay_ms = request.hedge_delay_ms
+        backup_candidates = [
+            worker for worker in live_workers
+            if worker["worker_id"] != selected_worker
+        ]
+        if request.policy == "adaptive_conformal":
+            completed_budget = recent_adaptive_budget_usage(connection)
+            pending_rows = connection.execute(
+                "SELECT payload_json FROM worker_jobs WHERE status IN ('queued', 'leased')"
+            ).fetchall()
+            pending_budget = 0
+            for pending_row in pending_rows:
+                pending_payload = json.loads(pending_row["payload_json"])
+                if (
+                    pending_payload.get("policy") == "adaptive_conformal"
+                    and pending_payload.get("adaptive_hedge")
+                ):
+                    pending_budget += 1
+            adaptive_budget_used = completed_budget + pending_budget
+
+            primary_forecast = forecasts[selected_worker]
+            if (
+                primary_forecast["upper_ttft_ms"] > request.ttft_target_ms
+                and backup_candidates
+                and request.duplicate_work_budget > 0
+                and adaptive_budget_used < request.duplicate_work_budget
+            ):
+                adaptive_hedge = True
+                adaptive_delay = request.ttft_target_ms - primary_forecast[
+                    "predicted_ttft_ms"
+                ]
+                effective_hedge_delay_ms = int(
+                    max(100, min(5000, adaptive_delay))
+                )
+
+        payload = request.dict()
+        payload["adaptive_hedge"] = adaptive_hedge
+        payload["adaptive_budget_used_before"] = adaptive_budget_used
+        payload["hedge_delay_ms"] = effective_hedge_delay_ms
+
+        primary_prediction = {
+            **forecasts[selected_worker],
+            "prompt_chars": prompt_chars,
+            "active_requests_at_launch": int(outstanding.get(selected_worker, 0)),
+            "network_rtt_ms": 0.0,
+        }
+
+        job_id = str(uuid.uuid4())
+        connection.execute(
+            """
+            INSERT INTO worker_jobs (
+                job_id, status, payload_json, target_worker_id, created_at
+            ) VALUES (?, 'queued', ?, ?, ?)
+            """,
+            (
+                job_id,
+                json.dumps(payload),
+                selected_worker,
+                now,
+            ),
+        )
+        primary_attempt_id = str(uuid.uuid4())
+
+        connection.execute(
+            """
+            INSERT INTO worker_attempts (
+                attempt_id,
+                job_id,
+                attempt_role,
+                status,
+                target_worker_id,
+                worker_id,
+                lease_until,
+                result_json,
+                prediction_json,
+                created_at,
+                completed_at,
+                cancel_requested
+            ) VALUES (?, ?, 'primary', 'queued', ?, NULL, NULL, NULL, ?, ?, NULL, 0)
+            """,
+            (
+                primary_attempt_id,
+                job_id,
+                selected_worker,
+                json.dumps(primary_prediction),
+                now,
+            ),
+        )
+
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "target_worker_id": selected_worker,
+        "policy": request.policy,
+        "primary_attempt_id": primary_attempt_id,
+        "adaptive_hedge": adaptive_hedge,
+        "hedge_delay_ms": effective_hedge_delay_ms,
+    }
+
+@app.get("/worker-jobs/{job_id}")
+async def get_worker_job(
+    job_id: str,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    require_api_token(authorization)
+
+    with db_connect() as connection:
+        row = connection.execute(
+            """
+            SELECT job_id, status, result_json
+            FROM worker_jobs
+            WHERE job_id = ?
+            """,
+            (job_id,),
+        ).fetchone()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    return {
+        "job_id": row["job_id"],
+        "status": row["status"],
+        "result": json.loads(row["result_json"]) if row["result_json"] else None,
+    }
+
+@app.post("/worker/heartbeat")
+async def worker_heartbeat(
+    request: WorkerHeartbeat,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    require_worker_token(authorization)
+
+    if request.status not in {"idle", "busy"}:
+        raise HTTPException(status_code=400, detail="Status must be idle or busy")
+
+    last_seen = time.time()
+
+    with db_connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO worker_registry (worker_id, model_id, status, last_seen)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(worker_id) DO UPDATE SET
+                model_id = excluded.model_id,
+                status = excluded.status,
+                last_seen = excluded.last_seen
+            """,
+            (request.worker_id, request.model_id, request.status, last_seen),
+        )
+
+    return {
+        "ok": True,
+        "worker_id": request.worker_id,
+        "status": request.status,
+        "last_seen": last_seen,
+    }
+
+def launch_due_fixed_delay_backups(
+    connection: sqlite3.Connection,
+    now: float,
+) -> int:
+    primary_attempts = connection.execute(
+        """
+        SELECT
+            primary_attempt.attempt_id,
+            primary_attempt.job_id,
+            primary_attempt.target_worker_id AS primary_worker_id,
+            primary_attempt.started_at,
+            job.payload_json
+        FROM worker_attempts AS primary_attempt
+        JOIN worker_jobs AS job ON job.job_id = primary_attempt.job_id
+        WHERE primary_attempt.attempt_role = 'primary'
+          AND primary_attempt.status = 'leased'
+          AND primary_attempt.started_at IS NOT NULL
+          AND job.status != 'done'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM worker_attempts AS existing_backup
+              WHERE existing_backup.job_id = primary_attempt.job_id
+                AND existing_backup.attempt_role = 'backup'
+          )
+        ORDER BY primary_attempt.started_at ASC
+        """
+    ).fetchall()
+
+    launched = 0
+    for primary in primary_attempts:
+        payload = json.loads(primary["payload_json"])
+        policy = payload.get("policy")
+        if policy not in {"fixed_delay_hedge", "adaptive_conformal"}:
+            continue
+        if policy == "adaptive_conformal" and not payload.get("adaptive_hedge"):
+            continue
+        if int(payload.get("duplicate_work_budget", 0)) < 1:
+            continue
+
+        hedge_delay_seconds = int(
+            payload.get("hedge_delay_ms", DEFAULT_HEDGE_DELAY_MS)
+        ) / 1000.0
+        if now < float(primary["started_at"]) + hedge_delay_seconds:
+            continue
+
+        live_workers = connection.execute(
+            """
+            SELECT worker_id
+            FROM worker_registry
+            WHERE model_id = ?
+              AND last_seen >= ?
+              AND worker_id != ?
+            ORDER BY worker_id
+            """,
+            (
+                payload.get("model_id", "Qwen/Qwen2.5-1.5B-Instruct"),
+                now - 120,
+                primary["primary_worker_id"],
+            ),
+        ).fetchall()
+        if not live_workers:
+            continue
+
+        outstanding_rows = connection.execute(
+            """
+            SELECT target_worker_id, COUNT(*) AS job_count
+            FROM worker_attempts
+            WHERE target_worker_id IS NOT NULL
+              AND (
+                  status = 'queued'
+                  OR (status = 'leased' AND lease_until >= ?)
+              )
+            GROUP BY target_worker_id
+            """,
+            (now,),
+        ).fetchall()
+        outstanding = {
+            row["target_worker_id"]: row["job_count"]
+            for row in outstanding_rows
+        }
+        backup_forecasts = {
+            worker["worker_id"]: forecast_worker(
+                worker["worker_id"],
+                len(payload["prompt"]),
+                int(outstanding.get(worker["worker_id"], 0)),
+                0.0,
+            )
+            for worker in live_workers
+        }
+        if policy == "adaptive_conformal":
+            backup_worker_id = min(
+                live_workers,
+                key=lambda worker: (
+                    backup_forecasts[worker["worker_id"]]["upper_ttft_ms"],
+                    outstanding.get(worker["worker_id"], 0),
+                    worker["worker_id"],
+                ),
+            )["worker_id"]
+        else:
+            backup_worker_id = min(
+                live_workers,
+                key=lambda worker: (
+                    outstanding.get(worker["worker_id"], 0),
+                    worker["worker_id"],
+                ),
+            )["worker_id"]
+
+        backup_prediction = {
+            **backup_forecasts[backup_worker_id],
+            "prompt_chars": len(payload["prompt"]),
+            "active_requests_at_launch": int(outstanding.get(backup_worker_id, 0)),
+            "network_rtt_ms": 0.0,
+        }
+
+        connection.execute(
+            """
+            INSERT INTO worker_attempts (
+                attempt_id, job_id, attempt_role, status, target_worker_id,
+                worker_id, lease_until, result_json, prediction_json, created_at,
+                started_at, completed_at, cancel_requested
+            ) VALUES (?, ?, 'backup', 'queued', ?, NULL, NULL, NULL, ?, ?, NULL, NULL, 0)
+            """,
+            (
+                str(uuid.uuid4()),
+                primary["job_id"],
+                backup_worker_id,
+                json.dumps(backup_prediction),
+                now,
+            ),
+        )
+        launched += 1
+
+    return launched
+
+
+@app.post("/worker-jobs/claim")
+async def claim_worker_job(
+    request: WorkerClaim,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    require_worker_token(authorization)
+
+    now = time.time()
+    lease_until = now + 900
+
+    with db_connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        launch_due_fixed_delay_backups(connection, now)
+
+        row = connection.execute(
+            """
+            SELECT
+                attempts.attempt_id,
+                attempts.job_id,
+                attempts.attempt_role,
+                jobs.payload_json
+            FROM worker_attempts AS attempts
+            JOIN worker_jobs AS jobs ON jobs.job_id = attempts.job_id
+            WHERE attempts.target_worker_id = ?
+              AND attempts.cancel_requested = 0
+              AND jobs.status != 'done'
+              AND (
+                  attempts.status = 'queued'
+                  OR (
+                      attempts.status = 'leased'
+                      AND attempts.lease_until < ?
+                  )
+              )
+            ORDER BY attempts.created_at ASC
+            LIMIT 1
+            """,
+            (request.worker_id, now),
+        ).fetchone()
+
+        if row is None:
+            return {"job": None}
+
+        updated = connection.execute(
+            """
+            UPDATE worker_attempts
+            SET status = 'leased', worker_id = ?, lease_until = ?,
+                started_at = COALESCE(started_at, ?)
+            WHERE attempt_id = ?
+              AND target_worker_id = ?
+              AND cancel_requested = 0
+              AND (
+                  status = 'queued'
+                  OR (status = 'leased' AND lease_until < ?)
+              )
+            """,
+            (
+                request.worker_id,
+                lease_until,
+                now,
+                row["attempt_id"],
+                request.worker_id,
+                now,
+            ),
+        ).rowcount
+
+        if updated != 1:
+            return {"job": None}
+
+        connection.execute(
+            """
+            UPDATE worker_jobs
+            SET status = 'leased',
+                worker_id = COALESCE(worker_id, ?),
+                lease_until = MAX(COALESCE(lease_until, 0), ?)
+            WHERE job_id = ? AND status != 'done'
+            """,
+            (request.worker_id, lease_until, row["job_id"]),
+        )
+
+        job = json.loads(row["payload_json"])
+        return {
+            "job": {
+                "job_id": row["job_id"],
+                "attempt_id": row["attempt_id"],
+                "attempt_role": row["attempt_role"],
+                **job,
+                "lease_until": lease_until,
+            }
+        }
+
+@app.post("/worker-jobs/{job_id}/result")
+async def submit_worker_result(
+    job_id: str,
+    request: WorkerJobResult,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    require_worker_token(authorization)
+
+    now = time.time()
+    result_json = json.dumps(request.dict())
+
+    with db_connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        row = connection.execute(
+            """
+            SELECT
+                attempts.attempt_role,
+                attempts.status AS attempt_status,
+                attempts.worker_id,
+                attempts.prediction_json,
+                jobs.status AS job_status,
+                jobs.payload_json,
+                jobs.created_at,
+                jobs.result_json
+            FROM worker_attempts AS attempts
+            JOIN worker_jobs AS jobs ON jobs.job_id = attempts.job_id
+            WHERE attempts.attempt_id = ? AND attempts.job_id = ?
+            """,
+            (request.attempt_id, job_id),
+        ).fetchone()
+
+        if row is None:
+            raise HTTPException(status_code=404, detail="Attempt not found")
+
+        if row["worker_id"] != request.worker_id:
+            raise HTTPException(
+                status_code=409,
+                detail="This attempt is not leased to this worker",
+            )
+
+        # A retry after a successful result upload is safe.
+        if row["job_status"] == "done":
+            saved_result = json.loads(row["result_json"] or "{}")
+            if saved_result.get("attempt_id") == request.attempt_id:
+                return {"job_id": job_id, "status": "done"}
+
+            connection.execute(
+                """
+                UPDATE worker_attempts
+                SET status = 'lost', result_json = ?, completed_at = ?,
+                    lease_until = NULL
+                WHERE attempt_id = ?
+                """,
+                (result_json, now, request.attempt_id),
+            )
+            return {"job_id": job_id, "status": "lost"}
+
+        if row["attempt_status"] != "leased":
+            raise HTTPException(
+                status_code=409,
+                detail="Attempt is not currently leased",
+            )
+
+        connection.execute(
+            """
+            UPDATE worker_attempts
+            SET status = 'done', result_json = ?, completed_at = ?,
+                lease_until = NULL
+            WHERE attempt_id = ?
+            """,
+            (result_json, now, request.attempt_id),
+        )
+
+        job_updated = connection.execute(
+            """
+            UPDATE worker_jobs
+            SET status = 'done', result_json = ?, worker_id = ?,
+                lease_until = NULL
+            WHERE job_id = ? AND status != 'done'
+            """,
+            (result_json, request.worker_id, job_id),
+        ).rowcount
+
+        if job_updated != 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Another attempt already completed this job",
+            )
+
+        # Mark other attempts for cancellation. Queued attempts can be
+        # cancelled immediately; a running worker will report back later.
+        connection.execute(
+            """
+            UPDATE worker_attempts
+            SET cancel_requested = 1,
+                status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END
+            WHERE job_id = ?
+              AND attempt_id != ?
+              AND status IN ('queued', 'leased')
+            """,
+            (job_id, request.attempt_id),
+        )
+
+        attempt_rows = connection.execute(
+            """
+            SELECT attempt_id, attempt_role, status, target_worker_id,
+                   worker_id, cancel_requested, result_json, prediction_json
+            FROM worker_attempts
+            WHERE job_id = ?
+            ORDER BY created_at
+            """,
+            (job_id,),
+        ).fetchall()
+
+    job_payload = json.loads(row["payload_json"])
+    prompt_chars = len(job_payload["prompt"])
+
+    primary = next(
+        (item for item in attempt_rows if item["attempt_role"] == "primary"),
+        None,
+    )
+    backup = next(
+        (item for item in attempt_rows if item["attempt_role"] == "backup"),
+        None,
+    )
+    primary_prediction = (
+        json.loads(primary["prediction_json"] or "{}") if primary else {}
+    )
+    backup_prediction = (
+        json.loads(backup["prediction_json"] or "{}") if backup else {}
+    )
+
+    logged_attempts = []
+    for item in attempt_rows:
+        attempt_result = json.loads(item["result_json"] or "{}")
+        prediction = json.loads(item["prediction_json"] or "{}")
+        logged_attempts.append(
+            {
+                "worker_id": item["worker_id"] or item["target_worker_id"],
+                "attempt_role": item["attempt_role"],
+                "status": item["status"],
+                "first_token_ms": attempt_result.get("first_token_ms"),
+                "predicted_ttft_ms": prediction.get("predicted_ttft_ms"),
+                "upper_ttft_ms": prediction.get("upper_ttft_ms"),
+                "prompt_chars": prediction.get("prompt_chars", prompt_chars),
+                "active_requests_at_launch": prediction.get(
+                    "active_requests_at_launch", 0
+                ),
+                "network_rtt_ms": prediction.get("network_rtt_ms", 0.0),
+                "predictor": prediction.get("predictor"),
+                "calibration_n": prediction.get("calibration_n", 0),
+                "output_chunks": 0,
+                "cancel_requested": bool(item["cancel_requested"]),
+                "error": None,
+            }
+        )
+
+    save_request(
+        {
+            "request_id": job_id,
+            "created_at": datetime.fromtimestamp(
+                row["created_at"], timezone.utc
+            ).isoformat(),
+            "policy": job_payload.get("policy", "round_robin"),
+            "winner_worker": request.worker_id,
+            "hedge_launched": backup is not None,
+            "loser_cancel_requested": any(
+                item["attempt_id"] != request.attempt_id
+                and item["cancel_requested"]
+                for item in attempt_rows
+            ),
+            "ttft_ms": request.first_token_ms,
+            "completion_ms": request.completion_ms,
+            "output_chunks": 0,
+            "outcome": "success",
+            "error": None,
+            "prompt_chars": prompt_chars,
+            "prompt_tokens_est": max(1, round(prompt_chars / 4)),
+            "primary_worker": (
+                primary["worker_id"] or primary["target_worker_id"]
+                if primary else None
+            ),
+            "backup_worker": (
+                backup["worker_id"] or backup["target_worker_id"]
+                if backup else None
+            ),
+            "backup_launched": backup is not None,
+            "winner_attempt": row["attempt_role"],
+            "loser_worker": None,
+            "loser_output_chunks": 0,
+            "predicted_primary_ms": primary_prediction.get("predicted_ttft_ms"),
+            "upper_primary_ms": primary_prediction.get("upper_ttft_ms"),
+            "predicted_backup_ms": backup_prediction.get("predicted_ttft_ms"),
+            "upper_backup_ms": backup_prediction.get("upper_ttft_ms"),
+            "ttft_target_ms": job_payload.get("ttft_target_ms"),
+            "adaptive_hedge_delay_ms": (
+                job_payload.get("hedge_delay_ms")
+                if job_payload.get("adaptive_hedge") else None
+            ),
+            "duplicate_budget_limit": job_payload.get("duplicate_work_budget"),
+            "duplicate_budget_used_before": job_payload.get(
+                "adaptive_budget_used_before", 0
+            ),
+            "primary_ttft_ms": (
+                request.first_token_ms
+                if row["attempt_role"] == "primary" else None
+            ),
+            "backup_ttft_ms": (
+                request.first_token_ms
+                if row["attempt_role"] == "backup" else None
+            ),
+            "primary_calibration_n": primary_prediction.get("calibration_n", 0),
+            "backup_calibration_n": backup_prediction.get("calibration_n", 0),
+            "attempts": logged_attempts,
+        }
+    )
+
+    return {"job_id": job_id, "status": "done"}
+
 
 @app.get("/workers")
 async def workers() -> list[dict[str, Any]]:
+    # Keep listing any workers configured with fixed URLs.
     statuses = await asyncio.gather(*(probe_worker(worker) for worker in WORKERS))
+    known_worker_ids = {status["worker_id"] for status in statuses}
+
     for status in statuses:
-        status["coordinator_active_attempts"] = active_attempts.get(status["worker_id"], 0)
-    return statuses
+        status["coordinator_active_attempts"] = active_attempts.get(
+            status["worker_id"], 0
+        )
+
+    # Add Kaggle workers that have sent a heartbeat in the last two minutes.
+    now = time.time()
+    with db_connect() as connection:
+        kaggle_workers = connection.execute(
+            """
+            SELECT worker_id, model_id, status, last_seen
+            FROM worker_registry
+            WHERE last_seen >= ?
+            ORDER BY last_seen DESC
+            """,
+            (now - 120,),
+        ).fetchall()
+
+    for worker in kaggle_workers:
+        if worker["worker_id"] in known_worker_ids:
+            continue
+
+        statuses.append(
+            {
+                "worker_id": worker["worker_id"],
+                "reachable": True,
+                "model": worker["model_id"],
+                "active_requests": 1 if worker["status"] == "busy" else 0,
+                "network_rtt_ms": None,
+                "error": None,
+                "coordinator_active_attempts": active_attempts.get(
+                    worker["worker_id"], 0
+                ),
+            }
+        )
+
+    return statuses 
 
 
 @app.get("/requests")

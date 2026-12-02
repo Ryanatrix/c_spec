@@ -1,0 +1,24 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama-data:/root/.ollama
+    restart: unless-stopped
+
+  worker:
+    build: ./worker
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      MODEL_NAME: qwen2.5:1.5b
+      WORKER_ID: hp-worker-3
+      COORDINATOR_URL: "${COORDINATOR_URL:?Set COORDINATOR_URL}"
+      COORDINATOR_MODEL_ID: "${COORDINATOR_MODEL_ID:-Qwen/Qwen2.5-1.5B-Instruct}"
+      WORKER_TOKEN: "${WORKER_TOKEN:?Set WORKER_TOKEN}"
+      POLL_INTERVAL_SECONDS: "2"
+      HEARTBEAT_INTERVAL_SECONDS: "20"
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+volumes:
+  ollama-data:
